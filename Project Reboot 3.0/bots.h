@@ -99,8 +99,36 @@ public:
 		return PawnClass;
 	}
 
+	// Set to false to disable random epic pickaxes completely
+	static inline const bool bEnableEpicPickaxes = true;
+
+	// Pickaxes the bots may use. If this list is empty, ALL epic pickaxes are used.
+	// To add more, look at the "Pickaxe in game: <name> rarity=<n>" lines in host.log and copy the name here.
+	static inline const std::vector<std::string> AllowedPickaxes = {
+		"Pickaxe_ID_015_HolidayCandyCane", // Candy Axe
+		"Pickaxe_ID_013_Teslacoil",
+		"Pickaxe_ID_016_Disco",
+		"Pickaxe_ID_017_Shark",
+		"Pickaxe_ID_018_Anchor",
+		"Pickaxe_ID_020_Keg",
+		"Pickaxe_ID_033_PotOfGold",
+		"Pickaxe_ID_041_PajamaParty",
+		"Pickaxe_ID_043_OrbitingPlanets",
+		"Pickaxe_ID_050_Graffiti",
+		"Pickaxe_ID_104_Cowgirl",
+		"Pickaxe_ID_110_Vampire",
+	};
+
+	// If the host crashes right after a line "Bot pickaxe: <name>", put that <name> here.
+	static inline const std::vector<std::string> BadPickaxes = {
+		// "Pickaxe_ID_088_PSBurnout",
+	};
+
 	void PickRandomEpicPickaxe()
 	{
+		if (!bEnableEpicPickaxes)
+			return;
+
 		auto FortPlayerController = Cast<AFortPlayerController>(Controller);
 
 		if (!FortPlayerController)
@@ -137,11 +165,32 @@ public:
 					if (RarityOffset == -1)
 						continue;
 
-					if (Pickaxe->Get<uint8_t>(RarityOffset) == 3) // 3 = Epic
-					{
-						EpicPickaxes.push_back(Pickaxe);
-						LOG_INFO(LogBots, "Epic pickaxe for bots: {}", Pickaxe->GetName());
-					}
+					const uint8_t Rarity = Pickaxe->Get<uint8_t>(RarityOffset);
+					LOG_INFO(LogBots, "Pickaxe in game: {} rarity={}", Pickaxe->GetName(), (int)Rarity);
+
+					const bool bAllowed = AllowedPickaxes.empty()
+						? (Rarity == 3) // 3 = Epic
+						: std::find(AllowedPickaxes.begin(), AllowedPickaxes.end(), Pickaxe->GetName()) != AllowedPickaxes.end();
+
+					if (!bAllowed)
+						continue;
+
+					if (std::find(BadPickaxes.begin(), BadPickaxes.end(), Pickaxe->GetName()) != BadPickaxes.end())
+						continue;
+
+					// only normal pickaxes: must have a valid WeaponDefinition named WID_Harvest_Pickaxe*
+					static auto WeaponDefinitionOffset = FindOffsetStruct("/Script/FortniteGame.AthenaPickaxeItemDefinition", "WeaponDefinition", false);
+
+					if (WeaponDefinitionOffset == -1)
+						continue;
+
+					auto WeaponDefinition = Pickaxe->Get<UObject*>(WeaponDefinitionOffset);
+
+					if (!WeaponDefinition || !WeaponDefinition->GetName().starts_with("WID_Harvest_Pickaxe"))
+						continue;
+
+					EpicPickaxes.push_back(Pickaxe);
+					LOG_INFO(LogBots, "Epic pickaxe for bots: {} ({})", Pickaxe->GetName(), WeaponDefinition->GetName());
 				}
 			}
 
@@ -149,7 +198,11 @@ public:
 		}
 
 		if (!EpicPickaxes.empty())
-			Loadout->GetPickaxe() = EpicPickaxes[std::rand() % EpicPickaxes.size()];
+		{
+			auto Chosen = EpicPickaxes[std::rand() % EpicPickaxes.size()];
+			LOG_INFO(LogBots, "Bot pickaxe: {}", Chosen->GetName());
+			Loadout->GetPickaxe() = Chosen;
+		}
 	}
 
 	void SetupInventory()
