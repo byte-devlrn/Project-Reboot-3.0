@@ -48,6 +48,10 @@ public:
 	bool bThanked = false;
 	bool bJumped = false;
 	bool bTriedEnterAircraft = false;
+	bool bMovementWoken = false;
+	bool bUseTeleport = false;
+	bool bHasBaseline = false;
+	float LastX = 0.f, LastY = 0.f;
 
 	void OnPlayerEncountered()
 	{
@@ -93,6 +97,59 @@ public:
 	static bool IsReadyToSpawnBot()
 	{
 		return PawnClass;
+	}
+
+	void PickRandomEpicPickaxe()
+	{
+		auto FortPlayerController = Cast<AFortPlayerController>(Controller);
+
+		if (!FortPlayerController)
+			return;
+
+		auto Loadout = FortPlayerController->GetCosmeticLoadout();
+
+		if (!Loadout)
+		{
+			LOG_WARN(LogBots, "No cosmetic loadout found for bot pickaxe!");
+			return;
+		}
+
+		static std::vector<UObject*> EpicPickaxes;
+		static bool bScanned = false;
+
+		if (!bScanned)
+		{
+			bScanned = true;
+
+			static auto PickaxeClass = FindObject<UClass>(L"/Script/FortniteGame.AthenaPickaxeItemDefinition");
+
+			if (PickaxeClass)
+			{
+				auto AllPickaxes = GetAllObjectsOfClass(PickaxeClass);
+
+				for (auto Pickaxe : AllPickaxes)
+				{
+					if (!Pickaxe || !Pickaxe->GetName().starts_with("Pickaxe_ID"))
+						continue;
+
+					static auto RarityOffset = Pickaxe->GetOffset("Rarity", false);
+
+					if (RarityOffset == -1)
+						continue;
+
+					if (Pickaxe->Get<uint8_t>(RarityOffset) == 3) // 3 = Epic
+					{
+						EpicPickaxes.push_back(Pickaxe);
+						LOG_INFO(LogBots, "Epic pickaxe for bots: {}", Pickaxe->GetName());
+					}
+				}
+			}
+
+			LOG_INFO(LogBots, "Found {} epic pickaxes for bots", EpicPickaxes.size());
+		}
+
+		if (!EpicPickaxes.empty())
+			Loadout->GetPickaxe() = EpicPickaxes[std::rand() % EpicPickaxes.size()];
 	}
 
 	void SetupInventory()
@@ -163,6 +220,7 @@ public:
 
 					if (auto FortPlayerController = Cast<AFortPlayerController>(Controller))
 					{
+						PickRandomEpicPickaxe();
 						UFortItem* PickaxeInstance = FortPlayerController->AddPickaxeToInventory();
 
 						if (PickaxeInstance)
@@ -428,7 +486,7 @@ namespace Bots
 			auto Transform = PlayerStart->GetTransform();
 			Transform.Translation.X += (std::rand() % 1200) - 600; // spread them out a bit
 			Transform.Translation.Y += (std::rand() % 1200) - 600;
-			Transform.Translation.Z += 150;
+			Transform.Translation.Z += 30;
 
 			if (SpawnBot(Transform, PlayerStart))
 				Spawned++;
@@ -481,6 +539,42 @@ namespace Bots
 		Controller->ProcessEvent(SetControlRotationFn, &NewRotation);
 	}
 
+	static void BotWakeMovement(APawn* Pawn)
+	{
+		static auto SetMovementModeFn = FindObject<UFunction>(L"/Script/Engine.CharacterMovementComponent.SetMovementMode");
+		static auto CharacterMovementOffset = Pawn->GetOffset("CharacterMovement", false);
+
+		if (!SetMovementModeFn || CharacterMovementOffset == -1)
+			return;
+
+		auto Movement = Pawn->Get<UObject*>(CharacterMovementOffset);
+
+		if (!Movement)
+			return;
+
+		struct { uint8_t NewMovementMode; uint8_t NewCustomMode; } Params{ 3, 0 }; // 3 = MOVE_Falling
+		Movement->ProcessEvent(SetMovementModeFn, &Params);
+	}
+
+	static void BotTeleportStep(APawn* Pawn, float Yaw, float Distance)
+	{
+		static auto TeleportFn = FindObject<UFunction>(L"/Script/Engine.Actor.K2_TeleportTo");
+
+		if (!TeleportFn)
+			return;
+
+		auto Loc = Pawn->GetActorLocation();
+		const float Rad = Yaw * 3.14159265f / 180.f;
+
+		FRotator Rot{};
+		Rot.Yaw = Yaw;
+
+		struct { FVector DestLocation; FRotator DestRotation; bool ReturnValue; } Params{
+			FVector(Loc.X + std::cos(Rad) * Distance, Loc.Y + std::sin(Rad) * Distance, Loc.Z), Rot, false };
+
+		Pawn->ProcessEvent(TeleportFn, &Params);
+	}
+
 	static void Tick()
 	{
 		const bool bBotsModeEnabled = IsBotsMode();
@@ -501,6 +595,46 @@ namespace Bots
 
 		const auto Phase = GameState->GetGamePhase();
 		const float Now = UGameplayStatics::GetTimeSeconds(World);
+
+		static float LastFrameTime = Now;
+		const float Dt = (std::min)(Now - LastFrameTime, 0.1f);
+		LastFrameTime = Now;
+
+		// One-time POI dump (send host.log after this)
+		static bool bPoiDumped = false;
+
+		if (bBotsModeEnabled && !bPoiDumped && Phase == EAthenaGamePhase::Warmup)
+		{
+			bPoiDumped = true;
+
+			static auto PoiVolumeClass = FindObject<UClass>(L"/Script/FortniteGame.FortPoiVolume");
+
+			if (PoiVolumeClass)
+			{
+				auto Pois = UGameplayStatics::GetAllActorsOfClass(World, PoiVolumeClass);
+				LOG_INFO(LogBots, "POI DUMP: {} volumes", Pois.Num());
+
+				for (int i = 0; i < Pois.Num(); ++i)
+				{
+					auto Poi = Pois.at(i);
+
+					if (!Poi)
+						continue;
+
+					auto Loc = Poi->GetActorLocation();
+					std::string TagStr = "?";
+
+					static auto LocationTagOffset = Poi->GetOffset("LocationTag", false);
+
+					if (LocationTagOffset != -1)
+						TagStr = Poi->Get<FName>(LocationTagOffset).ToString();
+
+					LOG_INFO(LogBots, "POI[{}] {} tag={} X={} Y={} Z={}", i, Poi->GetName(), TagStr, Loc.X, Loc.Y, Loc.Z);
+				}
+
+				Pois.Free();
+			}
+		}
 
 		// 1. Spawn the bots (a few per tick, once a human is connected, only during warmup)
 
@@ -608,8 +742,33 @@ namespace Bots
 
 			// 3. Very simple "casual player" movement: wander around in random directions, sometimes stand still, sometimes jump.
 
+			if (Phase == EAthenaGamePhase::Warmup && !PlayerBot.bMovementWoken)
+			{
+				PlayerBot.bMovementWoken = true;
+				BotWakeMovement(CurrentPawn);
+			}
+
 			if (Now >= PlayerBot.NextDecisionTime)
 			{
+				auto Loc = CurrentPawn->GetActorLocation();
+
+				// moved less than 100 units while it should have been walking -> movement component is not simulating
+				if (PlayerBot.bMoving && PlayerBot.bHasBaseline && !PlayerBot.bUseTeleport)
+				{
+					const float dx = Loc.X - PlayerBot.LastX;
+					const float dy = Loc.Y - PlayerBot.LastY;
+
+					if (dx * dx + dy * dy < 100.f * 100.f)
+					{
+						PlayerBot.bUseTeleport = true;
+						LOG_INFO(LogBots, "Bot {} is not moving, switching to teleport movement.", CurrentPlayerState->GetPlayerName().ToString());
+					}
+				}
+
+				PlayerBot.LastX = Loc.X;
+				PlayerBot.LastY = Loc.Y;
+				PlayerBot.bHasBaseline = true;
+
 				PlayerBot.NextDecisionTime = Now + 2.f + (std::rand() % 60) / 10.f;
 				PlayerBot.bMoving = (std::rand() % 100) < 80;
 				PlayerBot.MoveYaw = (float)(std::rand() % 360);
@@ -622,7 +781,12 @@ namespace Bots
 			}
 
 			if (PlayerBot.bMoving)
-				BotWalk(CurrentPlayer, CurrentPawn, PlayerBot.MoveYaw);
+			{
+				if (PlayerBot.bUseTeleport)
+					BotTeleportStep(CurrentPawn, PlayerBot.MoveYaw, 350.f * Dt);
+				else
+					BotWalk(CurrentPlayer, CurrentPawn, PlayerBot.MoveYaw);
+			}
 		}
 	}
 }
