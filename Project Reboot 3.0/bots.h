@@ -99,8 +99,8 @@ public:
 		return PawnClass;
 	}
 
-	// Set to false to disable random epic pickaxes completely
-	static inline const bool bEnableEpicPickaxes = true;
+	// Set to false to disable random epic pickaxes completely (false = stable, true crashes the host while spawning bots)
+	static inline const bool bEnableEpicPickaxes = false;
 
 	// Pickaxes the bots may use. If this list is empty, ALL epic pickaxes are used.
 	// To add more, look at the "Pickaxe in game: <name> rarity=<n>" lines in host.log and copy the name here.
@@ -656,7 +656,7 @@ namespace Bots
 		// One-time POI dump (send host.log after this)
 		static bool bPoiDumped = false;
 
-		if (bBotsModeEnabled && !bPoiDumped && Phase == EAthenaGamePhase::Warmup)
+		if (false && bBotsModeEnabled && !bPoiDumped && Phase == EAthenaGamePhase::Warmup) // POI dump disabled (all positions were 0)
 		{
 			bPoiDumped = true;
 
