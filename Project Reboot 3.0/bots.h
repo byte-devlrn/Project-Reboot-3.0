@@ -387,7 +387,7 @@ namespace Bots
 			if (Pos != std::string::npos)
 			{
 				int Amount = std::atoi(CommandLine.c_str() + Pos + 6);
-				Amount = std::clamp(Amount, 0, 99);
+				Amount = (std::clamp)(Amount, 0, 99);
 
 				if (Amount > 0)
 				{
@@ -510,7 +510,7 @@ namespace Bots
 
 			if (NetDriver && NetDriver->GetClientConnections().Num() > 0)
 			{
-				const int Batch = std::min(BotsToSpawnRemaining, 3);
+				const int Batch = (std::min)(BotsToSpawnRemaining, 3);
 				const int Spawned = SpawnBotsAtPlayerStarts(Batch);
 
 				BotsToSpawnRemaining -= Spawned;
