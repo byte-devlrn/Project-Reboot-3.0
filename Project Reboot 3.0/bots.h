@@ -5,6 +5,10 @@
 #include "FortAthenaAIBotController.h"
 #include "BuildingContainer.h"
 #include "botnames.h"
+#include "NetDriver.h"
+#include "GameplayStatics.h"
+#include <algorithm>
+#include <cmath>
 
 class BotPOI
 {
@@ -34,6 +38,16 @@ public:
 	int TotalPlayersEncountered;
 	std::vector<BotPOI> POIsTraveled;
 	float NextJumpTime = 1.0f;
+
+	// "Bots mode" state (see Bots::Tick)
+	float ThankAtTime = -1.f;
+	float JumpAtTime = -1.f;
+	float NextDecisionTime = 0.f;
+	float MoveYaw = 0.f;
+	bool bMoving = false;
+	bool bThanked = false;
+	bool bJumped = false;
+	bool bTriedEnterAircraft = false;
 
 	void OnPlayerEncountered()
 	{
@@ -284,6 +298,8 @@ public:
 			return;
 		}
 
+		bIsAthenaController = Cast<AFortPlayerControllerAthena>(Controller) != nullptr;
+
 		PlayerState->SetIsBot(true);
 
 		if (Controller->GetPawn() != Pawn)
@@ -347,112 +363,267 @@ namespace Bots
 		return playerBot.Controller;
 	}
 
-	static void SpawnBotsAtPlayerStarts(int AmountOfBots)
+	// ---------------------------------------------------------------------------------------------
+	// BOTS MODE
+	// Enabled by launching the host with  -bots=<N>  (max 99), e.g. -bots=99
+	// The bots are spawned (a few per tick) during Warmup, as soon as the first human is connected.
+	// ---------------------------------------------------------------------------------------------
+	static inline bool bBotsModeInitialized = false;
+	static inline bool bBotsMode = false;
+	static inline int BotsToSpawnRemaining = 0;
+	static inline int BotSpawnFailures = 0;
+	static inline float NextSpawnBatchTime = 0.f;
+	static inline float AircraftStartTime = -1.f;
+
+	static bool IsBotsMode()
 	{
-		return;
+		if (!bBotsModeInitialized)
+		{
+			bBotsModeInitialized = true;
 
-		auto GameState = Cast<AFortGameStateAthena>(GetWorld()->GetGameState());
-		auto GameMode = Cast<AFortGameModeAthena>(GetWorld()->GetGameMode());
+			std::string CommandLine = GetCommandLineA();
+			auto Pos = CommandLine.find("-bots=");
 
+			if (Pos != std::string::npos)
+			{
+				int Amount = std::atoi(CommandLine.c_str() + Pos + 6);
+				Amount = std::clamp(Amount, 0, 99);
+
+				if (Amount > 0)
+				{
+					bBotsMode = true;
+					BotsToSpawnRemaining = Amount;
+					LOG_INFO(LogBots, "Bots mode enabled, bots to spawn: {}", Amount);
+				}
+			}
+		}
+
+		return bBotsMode;
+	}
+
+	// Returns how many bots were actually spawned.
+	static int SpawnBotsAtPlayerStarts(int AmountOfBots)
+	{
 		static auto FortPlayerStartCreativeClass = FindObject<UClass>(L"/Script/FortniteGame.FortPlayerStartCreative");
 		static auto FortPlayerStartWarmupClass = FindObject<UClass>(L"/Script/FortniteGame.FortPlayerStartWarmup");
 		TArray<AActor*> PlayerStarts = UGameplayStatics::GetAllActorsOfClass(GetWorld(), Globals::bCreative ? FortPlayerStartCreativeClass : FortPlayerStartWarmupClass);
 
 		int ActorsNum = PlayerStarts.Num();
 
-		// Actors.Free();
-
 		if (ActorsNum == 0)
 		{
-			// LOG_INFO(LogDev, "No Actors!");
-			return;
+			LOG_ERROR(LogBots, "No player starts found to spawn bots at!");
+			return 0;
 		}
 
-		// Find playerstart (scuffed)
+		int Spawned = 0;
 
 		for (int i = 0; i < AmountOfBots; ++i)
 		{
-			AActor* PlayerStart = PlayerStarts.at(std::rand() % (PlayerStarts.size() - 1));
+			AActor* PlayerStart = PlayerStarts.at(std::rand() % ActorsNum);
 
 			if (!PlayerStart)
-			{
-				return;
-			}
+				continue;
 
-			auto NewBot = SpawnBot(PlayerStart->GetTransform(), PlayerStart);
-			NewBot->SetCanBeDamaged(Fortnite_Version < 7); // idk lol for spawn island
+			auto Transform = PlayerStart->GetTransform();
+			Transform.Translation.X += (std::rand() % 1200) - 600; // spread them out a bit
+			Transform.Translation.Y += (std::rand() % 1200) - 600;
+			Transform.Translation.Z += 150;
+
+			if (SpawnBot(Transform, PlayerStart))
+				Spawned++;
 		}
 
-		return;
+		PlayerStarts.Free();
+
+		return Spawned;
+	}
+
+	static AActor* GetAircraft(AFortGameStateAthena* GameState)
+	{
+		static auto AircraftsOffset = GameState->GetOffset("Aircrafts", false);
+
+		if (AircraftsOffset == -1)
+		{
+			static auto AircraftOffset = GameState->GetOffset("Aircraft");
+			return GameState->Get<AActor*>(AircraftOffset);
+		}
+
+		auto Aircrafts = GameState->GetPtr<TArray<AActor*>>(AircraftsOffset);
+		return Aircrafts->Num() > 0 ? Aircrafts->at(0) : nullptr;
+	}
+
+	static void BotWalk(AController* Controller, APawn* Pawn, float Yaw)
+	{
+		static auto SetControlRotationFn = FindObject<UFunction>(L"/Script/Engine.Controller.SetControlRotation");
+		static auto AddMovementInputFn = FindObject<UFunction>(L"/Script/Engine.Pawn.AddMovementInput");
+
+		if (!SetControlRotationFn || !AddMovementInputFn)
+			return;
+
+		const float Rad = Yaw * 3.14159265f / 180.f;
+
+		struct { FVector WorldDirection; float ScaleValue; bool bForce; } AddMovementInputParams{ FVector(std::cos(Rad), std::sin(Rad), 0), 1.f, false };
+
+		Pawn->ProcessEvent(AddMovementInputFn, &AddMovementInputParams);
+	}
+
+	static void BotLook(AController* Controller, float Yaw)
+	{
+		static auto SetControlRotationFn = FindObject<UFunction>(L"/Script/Engine.Controller.SetControlRotation");
+
+		if (!SetControlRotationFn)
+			return;
+
+		FRotator NewRotation{};
+		NewRotation.Yaw = Yaw;
+
+		Controller->ProcessEvent(SetControlRotationFn, &NewRotation);
 	}
 
 	static void Tick()
 	{
-		if (AllPlayerBotsToTick.size() == 0)
+		const bool bBotsModeEnabled = IsBotsMode();
+
+		if (!bBotsModeEnabled && AllPlayerBotsToTick.size() == 0)
 			return;
 
-		auto GameState = Cast<AFortGameStateAthena>(GetWorld()->GetGameState());
-		auto GameMode = Cast<AFortGameModeAthena>(GetWorld()->GetGameMode());
+		auto World = GetWorld();
 
-		// auto AllBuildingContainers = UGameplayStatics::GetAllActorsOfClass(GetWorld(), ABuildingContainer::StaticClass());
+		if (!World)
+			return;
 
-		// for (int i = 0; i < GameMode->GetAlivePlayers().Num(); ++i)
+		auto GameState = Cast<AFortGameStateAthena>(World->GetGameState());
+		auto GameMode = Cast<AFortGameModeAthena>(World->GetGameMode());
+
+		if (!GameState || !GameMode)
+			return;
+
+		const auto Phase = GameState->GetGamePhase();
+		const float Now = UGameplayStatics::GetTimeSeconds(World);
+
+		// 1. Spawn the bots (a few per tick, once a human is connected, only during warmup)
+
+		if (bBotsModeEnabled && BotsToSpawnRemaining > 0 && Phase == EAthenaGamePhase::Warmup && PlayerBot::IsReadyToSpawnBot() && Now >= NextSpawnBatchTime)
+		{
+			auto NetDriver = World->GetNetDriver();
+
+			if (NetDriver && NetDriver->GetClientConnections().Num() > 0)
+			{
+				const int Batch = std::min(BotsToSpawnRemaining, 3);
+				const int Spawned = SpawnBotsAtPlayerStarts(Batch);
+
+				BotsToSpawnRemaining -= Spawned;
+				NextSpawnBatchTime = Now + 0.25f;
+
+				if (Spawned == 0 && ++BotSpawnFailures > 20)
+				{
+					LOG_ERROR(LogBots, "Giving up spawning bots after too many failures!");
+					BotsToSpawnRemaining = 0;
+				}
+
+				if (BotsToSpawnRemaining == 0)
+					LOG_INFO(LogBots, "Finished spawning all bots! Total: {}", AllPlayerBotsToTick.size());
+			}
+		}
+
+		// 2. Tick the bots
+
+		if (Phase >= EAthenaGamePhase::Aircraft && AircraftStartTime < 0.f)
+			AircraftStartTime = Now;
+
+		static auto ServerThankBusDriverFn = FindObject<UFunction>(L"/Script/FortniteGame.FortPlayerControllerAthena.ServerThankBusDriver");
+		static auto ServerAttemptAircraftJumpFn = FindObject<UFunction>(L"/Script/FortniteGame.FortPlayerControllerAthena.ServerAttemptAircraftJump");
+		static auto JumpFn = FindObject<UFunction>(L"/Script/Engine.Character.Jump");
+
+		AActor* Aircraft = Phase >= EAthenaGamePhase::Aircraft ? GetAircraft(GameState) : nullptr;
+
 		for (auto& PlayerBot : AllPlayerBotsToTick)
 		{
 			auto CurrentPlayer = PlayerBot.Controller;
 
-			if (CurrentPlayer->IsActorBeingDestroyed())
-				continue;
-
-			auto CurrentPawn = CurrentPlayer->GetPawn();
-
-			if (CurrentPawn->IsActorBeingDestroyed())
+			if (!CurrentPlayer || CurrentPlayer->IsActorBeingDestroyed())
 				continue;
 
 			auto CurrentPlayerState = Cast<AFortPlayerStateAthena>(CurrentPlayer->GetPlayerState());
 
-			if (!CurrentPlayerState 
-				// || !CurrentPlayerState->IsBot()
-				)
+			if (!CurrentPlayerState)
 				continue;
 
-			if (GameState->GetGamePhase() == EAthenaGamePhase::Warmup)
+			// NOTE: after jumping from the bus the controller gets a NEW pawn, so always ask the controller.
+			auto CurrentPawn = CurrentPlayer->GetPawn();
+
+			if (Phase >= EAthenaGamePhase::Aircraft && !PlayerBot.bJumped)
 			{
-				/* if (!CurrentPlayer->IsPlayingEmote())
+				if (PlayerBot.JumpAtTime < 0.f)
 				{
-					static auto AthenaDanceItemDefinitionClass = FindObject<UClass>("/Script/FortniteGame.AthenaDanceItemDefinition");
-					auto RandomDanceID = GetRandomObjectOfClass(AthenaDanceItemDefinitionClass);
-
-					CurrentPlayer->ServerPlayEmoteItemHook(CurrentPlayer, RandomDanceID);
-				} */
-			}	
-
-			if (PlayerBot.bIsAthenaController && CurrentPlayerState->IsInAircraft() && !CurrentPlayerState->HasThankedBusDriver())
-			{
-				static auto ServerThankBusDriverFn = FindObject<UFunction>(L"/Script/FortniteGame.FortPlayerControllerAthena.ServerThankBusDriver");
-				CurrentPlayer->ProcessEvent(ServerThankBusDriverFn);
-			}
-
-			if (CurrentPawn)
-			{
-				if (PlayerBot.NextJumpTime <= UGameplayStatics::GetTimeSeconds(GetWorld()))
-				{
-					static auto JumpFn = FindObject<UFunction>(L"/Script/Engine.Character.Jump");
-
-					CurrentPawn->ProcessEvent(JumpFn);
-					PlayerBot.NextJumpTime = UGameplayStatics::GetTimeSeconds(GetWorld()) + (rand() % 4 + 3);
+					PlayerBot.ThankAtTime = AircraftStartTime + 1.f + (std::rand() % 50) / 10.f;      // 1 - 6s after the bus started
+					PlayerBot.JumpAtTime = AircraftStartTime + 4.f + (std::rand() % 400) / 10.f;      // 4 - 44s after the bus started
 				}
+
+				bool bInAircraft = CurrentPlayerState->IsInAircraft();
+
+				// Fallback: if the game did not put the bot in the bus by itself, do it manually (once).
+				if (!bInAircraft && !PlayerBot.bTriedEnterAircraft && Aircraft && Now > AircraftStartTime + 3.f)
+				{
+					PlayerBot.bTriedEnterAircraft = true;
+					LOG_INFO(LogBots, "Bot {} was not in the aircraft, entering manually.", CurrentPlayerState->GetPlayerName().ToString());
+					AFortPlayerControllerAthena::EnterAircraftHook(CurrentPlayer, Aircraft);
+					bInAircraft = CurrentPlayerState->IsInAircraft();
+				}
+
+				if (!bInAircraft)
+					continue;
+
+				if (!PlayerBot.bThanked && Now >= PlayerBot.ThankAtTime)
+				{
+					PlayerBot.bThanked = true;
+
+					if (ServerThankBusDriverFn)
+						CurrentPlayer->ProcessEvent(ServerThankBusDriverFn);
+				}
+
+				if (Now >= PlayerBot.JumpAtTime)
+				{
+					PlayerBot.bJumped = true;
+					PlayerBot.NextDecisionTime = Now + 6.f; // let them fall / glide for a bit first
+
+					if (ServerAttemptAircraftJumpFn)
+					{
+						FRotator JumpRotation{};
+						JumpRotation.Yaw = (float)(std::rand() % 360);
+						CurrentPlayer->ProcessEvent(ServerAttemptAircraftJumpFn, &JumpRotation);
+					}
+					else
+					{
+						LOG_ERROR(LogBots, "Could not find ServerAttemptAircraftJump!");
+					}
+				}
+
+				continue;
 			}
 
-			/* bool bShouldJumpFromBus = CurrentPlayerState->IsInAircraft(); // TODO (Milxnor) add a random percent thing
+			if (!CurrentPawn || CurrentPawn->IsActorBeingDestroyed())
+				continue;
 
-			if (bShouldJumpFromBus)
+			// 3. Very simple "casual player" movement: wander around in random directions, sometimes stand still, sometimes jump.
+
+			if (Now >= PlayerBot.NextDecisionTime)
 			{
-				CurrentPlayer->ServerAttemptAircraftJumpHook(CurrentPlayer, FRotator());
-			} */
-		}
+				PlayerBot.NextDecisionTime = Now + 2.f + (std::rand() % 60) / 10.f;
+				PlayerBot.bMoving = (std::rand() % 100) < 80;
+				PlayerBot.MoveYaw = (float)(std::rand() % 360);
 
-		// AllBuildingContainers.Free();
+				if (PlayerBot.bMoving)
+					BotLook(CurrentPlayer, PlayerBot.MoveYaw);
+
+				if (JumpFn && (std::rand() % 100) < 25)
+					CurrentPawn->ProcessEvent(JumpFn);
+			}
+
+			if (PlayerBot.bMoving)
+				BotWalk(CurrentPlayer, CurrentPawn, PlayerBot.MoveYaw);
+		}
 	}
 }
 

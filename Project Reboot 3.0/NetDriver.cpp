@@ -60,10 +60,10 @@ void UNetDriver::TickFlushHook(UNetDriver* NetDriver)
 		bShouldDestroyAllPlayerBuilds = false;
 	}
 	
-	/* if (bEnableBotTick)
+	if (bEnableBotTick || Bots::IsBotsMode())
 	{
 		Bots::Tick();
-	} */
+	}
 
 	if (Globals::bStartedListening)
 	{
