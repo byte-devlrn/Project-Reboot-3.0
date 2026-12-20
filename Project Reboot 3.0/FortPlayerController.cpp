@@ -1,4 +1,5 @@
 #include "FortPlayerController.h"
+#include "OneStarEvents.h"
 
 #include "Rotator.h"
 #include "BuildingSMActor.h"
@@ -472,6 +473,9 @@ void AFortPlayerController::ServerAttemptInteractHook(UObject* Context, FFrame* 
 		BuildingContainer->SetBitfieldValue(bAlreadySearchedOffset, bAlreadySearchedFieldMask, true);
 		(*(int*)(__int64(SearchBounceData) + SearchAnimationCountOffset))++;
 		BuildingContainer->BounceContainer();
+
+		if (auto ChestPlayerState = PlayerController->GetPlayerState())
+			OneStarEvents::Send("chest", ChestPlayerState->GetPlayerName().ToString());
 
 		BuildingContainer->ForceNetUpdate(); // ?
 
@@ -1388,6 +1392,8 @@ void AFortPlayerController::ClientOnPawnDiedHook(AFortPlayerController* PlayerCo
 				KillerPlayerState->Get<int>(MemberOffsets::FortPlayerStateAthena::TeamKillScore)++;
 
 			KillerPlayerState->ClientReportKill(DeadPlayerState);
+
+			OneStarEvents::Send("kill", KillerPlayerState->GetPlayerName().ToString());
 
 			// KillerPlayerState->OnRep_Kills();
 
