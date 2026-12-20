@@ -976,6 +976,32 @@ DWORD WINAPI Main(LPVOID)
     }
 #endif
 
+    // Host settings from the command line (replaces the old memory-patching of the menu values from the launcher):
+    //   -bussec=<seconds>  -busplayers=<count>  -nomcp=<0|1>  -autobus
+    {
+        std::string RebootCommandLine = GetCommandLineA();
+
+        auto GetRebootArg = [&](const char* Name) -> const char*
+        {
+            auto Pos = RebootCommandLine.find(Name);
+            return Pos == std::string::npos ? nullptr : RebootCommandLine.c_str() + Pos + strlen(Name);
+        };
+
+        if (auto Value = GetRebootArg("-bussec="))
+            AutoBusStartSeconds = (float)atof(Value);
+
+        if (auto Value = GetRebootArg("-busplayers="))
+            NumRequiredPlayersToStart = atoi(Value);
+
+        if (auto Value = GetRebootArg("-nomcp="))
+            Globals::bNoMCP = atoi(Value) != 0;
+
+        if (RebootCommandLine.find("-autobus") != std::string::npos)
+            Globals::bAutoRestart = true;
+
+        LOG_INFO(LogDev, "Host settings: AutoBusStartSeconds={} NumRequiredPlayersToStart={} bNoMCP={} bAutoRestart={}", AutoBusStartSeconds, NumRequiredPlayersToStart, Globals::bNoMCP, Globals::bAutoRestart);
+    }
+
     CreateThread(0, 0, GuiThread, 0, 0, 0);
 
     while (SecondsUntilTravel > 0)
