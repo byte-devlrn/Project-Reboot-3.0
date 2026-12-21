@@ -102,6 +102,11 @@ public:
 	// Set to false to disable random epic pickaxes completely (false = stable, true crashes the host while spawning bots)
 	static inline const bool bEnableEpicPickaxes = false;
 
+	// Crash-isolation switches (7.40). Turn them on ONE by one after the host is stable.
+	static inline const bool bBotsEquipPickaxe = false;   // AddPickaxeToInventory + ServerExecuteInventoryItemHook
+	static inline const bool bBotsRandomHero = false;     // false = always the default known-good HID
+	static inline const bool bBotsApplyCosmetics = true;  // ApplyHID
+
 	// Pickaxes the bots may use. If this list is empty, ALL epic pickaxes are used.
 	// To add more, look at the "Pickaxe in game: <name> rarity=<n>" lines in host.log and copy the name here.
 	static inline const std::vector<std::string> AllowedPickaxes = {
@@ -268,17 +273,23 @@ public:
 
 						// TODO: Check if it is FortSmartBuildingItemDefinition
 
+						if (!StartingItem.GetItem())
+							continue;
+
 						(*Inventory)->AddItem(StartingItem.GetItem(), nullptr, StartingItem.GetCount());
 					}
 
-					if (auto FortPlayerController = Cast<AFortPlayerController>(Controller))
+					if (bBotsEquipPickaxe)
 					{
-						PickRandomEpicPickaxe();
-						UFortItem* PickaxeInstance = FortPlayerController->AddPickaxeToInventory();
-
-						if (PickaxeInstance)
+						if (auto FortPlayerController = Cast<AFortPlayerController>(Controller))
 						{
-							FortPlayerController->ServerExecuteInventoryItemHook(FortPlayerController, PickaxeInstance->GetItemEntry()->GetItemGuid());
+							PickRandomEpicPickaxe();
+							UFortItem* PickaxeInstance = FortPlayerController->AddPickaxeToInventory();
+
+							if (PickaxeInstance && PickaxeInstance->GetItemEntry())
+							{
+								FortPlayerController->ServerExecuteInventoryItemHook(FortPlayerController, PickaxeInstance->GetItemEntry()->GetItemGuid());
+							}
 						}
 					}
 
@@ -290,22 +301,37 @@ public:
 
 	void PickRandomLoadout()
 	{
-		auto AllHeroTypes = GetAllObjectsOfClass(FindObject<UClass>(L"/Script/FortniteGame.FortHeroType"));
-		std::vector<UFortItemDefinition*> AthenaHeroTypes;
+		if (!PlayerState)
+			return;
 
 		UFortItemDefinition* HeroType = FindObject<UFortItemDefinition>(L"/Game/Athena/Heroes/HID_030_Athena_Commando_M_Halloween.HID_030_Athena_Commando_M_Halloween");
 
-		for (int i = 0; i < AllHeroTypes.size(); ++i)
+		if (bBotsRandomHero)
 		{
-			auto CurrentHeroType = (UFortItemDefinition*)AllHeroTypes.at(i);
+			static auto HeroTypeClass = FindObject<UClass>(L"/Script/FortniteGame.FortHeroType");
+			std::vector<UFortItemDefinition*> AthenaHeroTypes;
 
-			if (CurrentHeroType->GetPathName().starts_with("/Game/Athena/Heroes/"))
-				AthenaHeroTypes.push_back(CurrentHeroType);
+			if (HeroTypeClass)
+			{
+				auto AllHeroTypes = GetAllObjectsOfClass(HeroTypeClass);
+
+				for (int i = 0; i < AllHeroTypes.size(); ++i)
+				{
+					auto CurrentHeroType = (UFortItemDefinition*)AllHeroTypes.at(i);
+
+					if (CurrentHeroType && CurrentHeroType->GetPathName().starts_with("/Game/Athena/Heroes/"))
+						AthenaHeroTypes.push_back(CurrentHeroType);
+				}
+			}
+
+			if (AthenaHeroTypes.size())
+				HeroType = AthenaHeroTypes.at(std::rand() % AthenaHeroTypes.size());
 		}
 
-		if (AthenaHeroTypes.size())
+		if (!HeroType)
 		{
-			HeroType = AthenaHeroTypes.at(std::rand() % AthenaHeroTypes.size());
+			LOG_WARN(LogBots, "No HeroType found for bot!");
+			return;
 		}
 
 		static auto HeroTypeOffset = PlayerState->GetOffset("HeroType");
@@ -314,6 +340,9 @@ public:
 
 	void ApplyCosmeticLoadout()
 	{
+		if (!PlayerState || !Pawn)
+			return;
+
 		static auto HeroTypeOffset = PlayerState->GetOffset("HeroType");
 		const auto CurrentHeroType = PlayerState->Get(HeroTypeOffset);
 
@@ -443,9 +472,16 @@ public:
 			PlayerAbilitySet->GiveToAbilitySystem(AbilitySystemComponent);
 		}
 
+		LOG_INFO(LogBots, "[BotStep] abilities done");
 		SetupInventory();
+		LOG_INFO(LogBots, "[BotStep] inventory done");
 		PickRandomLoadout();
-		ApplyCosmeticLoadout();
+		LOG_INFO(LogBots, "[BotStep] hero done");
+
+		if (bBotsApplyCosmetics)
+			ApplyCosmeticLoadout();
+
+		LOG_INFO(LogBots, "[BotStep] cosmetics done");
 
 		if (!ShouldUseAIBotController())
 		{
