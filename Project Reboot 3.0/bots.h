@@ -781,6 +781,15 @@ namespace Bots
 	{
 		const FVector Location = Pawn->GetActorLocation();
 
+		// Diagnostics for the first 3 bots that jump: where are they every second?
+		static std::vector<APawn*> Watched;
+
+		if (Watched.size() < 3 && std::find(Watched.begin(), Watched.end(), Pawn) == Watched.end())
+			Watched.push_back(Pawn);
+
+		if (std::find(Watched.begin(), Watched.end(), Pawn) != Watched.end() && (int)(Now - Bot.AirStartTime) != (int)(Now - Dt - Bot.AirStartTime))
+			LOG_INFO(LogBots, "[Landing] pawn={} t={} X={} Y={} Z={} chute={}", __int64(Pawn), Now - Bot.AirStartTime, Location.X, Location.Y, Location.Z, Bot.bChuteOpen);
+
 		if (!Bot.bChuteOpen && Now >= Bot.NextGroundProbeTime)
 		{
 			Bot.NextGroundProbeTime = Now + 0.25f;
@@ -818,6 +827,7 @@ namespace Bots
 
 		if (bHitSomething || Next.Z < MinAltitude || Now - Bot.AirStartTime > MaxAirSeconds)
 		{
+			LOG_INFO(LogBots, "[Landing] END pawn={} hit={} Z={} seconds={}", __int64(Pawn), bHitSomething, Pawn->GetActorLocation().Z, Now - Bot.AirStartTime);
 			Bot.bInAir = false;
 			Bot.bMoving = false;
 			Bot.bHasBaseline = false;
@@ -999,7 +1009,15 @@ namespace Bots
 			}
 
 			if (!CurrentPawn || CurrentPawn->IsActorBeingDestroyed())
+			{
+				if (PlayerBot.bInAir)
+				{
+					PlayerBot.bInAir = false;
+					LOG_INFO(LogBots, "[Landing] LOST PAWN t={} exists={}", Now - PlayerBot.AirStartTime, CurrentPawn != nullptr);
+				}
+
 				continue;
+			}
 
 			if (PlayerBot.bInAir)
 			{
