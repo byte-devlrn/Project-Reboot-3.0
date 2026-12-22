@@ -7,6 +7,7 @@
 namespace Globals
 {
 	extern inline bool bCreative = false;
+	extern inline int BasePort = 7777; // -port=
 	extern inline bool bGoingToPlayEvent = false;
 	extern inline bool bEnableAGIDs = true;
 	extern inline bool bNoMCP = true;

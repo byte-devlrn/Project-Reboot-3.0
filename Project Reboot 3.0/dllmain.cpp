@@ -999,6 +999,59 @@ DWORD WINAPI Main(LPVOID)
         if (RebootCommandLine.find("-autobus") != std::string::npos)
             Globals::bAutoRestart = true;
 
+        // -playlist=<object path or short name like playlist_defaultduo>   -port=<listen port>
+        auto GetRebootString = [&](const char* Name) -> std::string
+        {
+            auto Value = GetRebootArg(Name);
+
+            if (!Value)
+                return "";
+
+            std::string Result(Value);
+            return Result.substr(0, Result.find_first_of(" \""));
+        };
+
+        auto Playlist = GetRebootString("-playlist=");
+
+        if (!Playlist.empty())
+        {
+            std::string Lower = Playlist;
+
+            for (auto& Char : Lower)
+                Char = (char)tolower((unsigned char)Char);
+
+            const std::pair<const char*, const char*> KnownPlaylists[] = {
+                { "playlist_defaultsolo", "/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo" },
+                { "playlist_defaultduo", "/Game/Athena/Playlists/Playlist_DefaultDuo.Playlist_DefaultDuo" },
+                { "playlist_defaulttrios", "/Game/Athena/Playlists/Trios/Playlist_Trios.Playlist_Trios" },
+                { "playlist_trios", "/Game/Athena/Playlists/Trios/Playlist_Trios.Playlist_Trios" },
+                { "playlist_defaultsquad", "/Game/Athena/Playlists/Playlist_DefaultSquad.Playlist_DefaultSquad" },
+                { "playlist_showdownalt_solo", "/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Solo.Playlist_ShowdownAlt_Solo" },
+                { "playlist_showdownalt_duos", "/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Duos.Playlist_ShowdownAlt_Duos" },
+                { "playlist_playgroundv2", "/Game/Athena/Playlists/Creative/Playlist_PlaygroundV2.Playlist_PlaygroundV2" },
+            };
+
+            std::string FullPath = Playlist;
+
+            for (auto& Known : KnownPlaylists)
+            {
+                if (Lower == Known.first)
+                    FullPath = Known.second;
+            }
+
+            PlaylistName = FullPath;
+
+            if (Lower.find("playgroundv2") != std::string::npos)
+                Globals::bCreative = true;
+        }
+
+        auto Port = GetRebootString("-port=");
+
+        if (!Port.empty() && atoi(Port.c_str()) > 0)
+            Globals::BasePort = atoi(Port.c_str());
+
+        LOG_INFO(LogDev, "Playlist={} Port={} Creative={}", PlaylistName, Globals::BasePort, Globals::bCreative);
+
         LOG_INFO(LogDev, "Host settings: AutoBusStartSeconds={} NumRequiredPlayersToStart={} bNoMCP={} bAutoRestart={}", AutoBusStartSeconds, NumRequiredPlayersToStart, Globals::bNoMCP, Globals::bAutoRestart);
     }
 

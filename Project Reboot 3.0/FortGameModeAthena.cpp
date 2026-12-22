@@ -44,6 +44,25 @@ static UFortPlaylistAthena* GetPlaylistToUse()
 
 	auto Playlist = FindObject<UFortPlaylistAthena>(PlaylistName);
 
+	if (!Playlist)
+	{
+		// The path differs on this version: look for a loaded playlist with the same object name.
+		const std::string WantedName = PlaylistName.substr(PlaylistName.find_last_of("./") + 1);
+		static auto PlaylistClass = FindObject<UClass>(L"/Script/FortniteGame.FortPlaylistAthena");
+
+		for (auto Object : GetAllObjectsOfClass(PlaylistClass))
+		{
+			if (Object && _stricmp(Object->GetName().c_str(), WantedName.c_str()) == 0)
+			{
+				Playlist = (UFortPlaylistAthena*)Object;
+				break;
+			}
+		}
+
+		if (!Playlist)
+			LOG_ERROR(LogPlaylist, "Playlist not found: {}", PlaylistName);
+	}
+
 	if (Globals::bGoingToPlayEvent)
 	{
 		if (Fortnite_Version != 12.61)

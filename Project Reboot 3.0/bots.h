@@ -42,6 +42,12 @@ public:
 	// "Bots mode" state (see Bots::Tick)
 	float ThankAtTime = -1.f;
 	float JumpAtTime = -1.f;
+
+	// Landing after the bus (the server drives the fall, bots have no client to do it)
+	bool bInAir = false;
+	bool bChuteOpen = false;
+	float AirStartTime = 0.f;
+	float NextGroundProbeTime = 0.f;
 	float NextDecisionTime = 0.f;
 	float MoveYaw = 0.f;
 	bool bMoving = false;
@@ -545,7 +551,7 @@ namespace Bots
 			}
 		}
 
-		return bBotsMode;
+		return bBotsMode && !Globals::bCreative;
 	}
 
 	// Returns how many bots were actually spawned.
@@ -664,6 +670,172 @@ namespace Bots
 		Pawn->ProcessEvent(TeleportFn, &Params);
 	}
 
+	// ---------------------------------------------------------------------------------------------
+	// LANDING: skydive -> parachute (with contrail) -> ground
+	// ---------------------------------------------------------------------------------------------
+	static constexpr float SkydiveFallSpeed = 2500.f;
+	static constexpr float ChuteFallSpeed = 800.f;
+	static constexpr float ChuteDeployHeight = 3500.f;   // above whatever is below the bot
+	static constexpr float ForwardAirSpeed = 500.f;      // drift towards the island center
+	static constexpr float MaxAirSeconds = 90.f;
+	static constexpr float MinAltitude = -3000.f;        // safety net over water
+
+	// Moves the pawn with collision sweep. Returns true if something stopped it before the destination.
+	static bool BotSweepTo(APawn* Pawn, const FVector& Destination)
+	{
+		static auto SetLocationFn = FindObject<UFunction>(L"/Script/Engine.Actor.K2_SetActorLocation");
+		static int SweepOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "bSweep", false);
+		static int TeleportOffset = FindOffsetStruct("/Script/Engine.Actor.K2_SetActorLocation", "bTeleport", false);
+
+		if (!SetLocationFn || SweepOffset <= 0 || TeleportOffset <= 0)
+			return false;
+
+		alignas(16) uint8_t Params[1024]{};
+		*(FVector*)Params = Destination;
+		*(bool*)(Params + SweepOffset) = true;
+		*(bool*)(Params + TeleportOffset) = true;
+
+		Pawn->ProcessEvent(SetLocationFn, Params);
+
+		return Pawn->GetActorLocation().Z > Destination.Z + 20.f;
+	}
+
+	static void BotSetAirFlag(APawn* Pawn, const char* PropertyName, const wchar_t* OnRepName, bool bValue)
+	{
+		const int Offset = Pawn->GetOffset(PropertyName, false);
+
+		if (Offset == -1)
+			return;
+
+		Pawn->SetBitfieldValue(Offset, GetFieldMask(Pawn->GetProperty(PropertyName)), bValue);
+
+		if (auto OnRepFn = FindObject<UFunction>(OnRepName))
+		{
+			uint8_t Params[16]{};
+			*(bool*)Params = !bValue; // some versions pass the old value
+			Pawn->ProcessEvent(OnRepFn, Params);
+		}
+	}
+
+	// Gives the bot pawn a glider and a random contrail so they are visible while it drops.
+	static void BotApplyAirCosmetics(APawn* Pawn)
+	{
+		static int LoadoutOffset = Pawn->GetOffset("CosmeticLoadout", false);
+		static int GliderOffset = FindOffsetStruct("/Script/FortniteGame.FortAthenaLoadout", "Glider", false);
+		static int ContrailOffset = FindOffsetStruct("/Script/FortniteGame.FortAthenaLoadout", "SkyDiveContrail", false);
+
+		if (LoadoutOffset == -1)
+			return;
+
+		auto Loadout = Pawn->GetPtr<uint8_t>(LoadoutOffset);
+
+		if (GliderOffset > 0 && !*(UObject**)(Loadout + GliderOffset))
+		{
+			static auto DefaultGlider = FindObject(L"/Game/Athena/Items/Cosmetics/Gliders/DefaultGlider.DefaultGlider");
+
+			if (DefaultGlider)
+				*(UObject**)(Loadout + GliderOffset) = DefaultGlider;
+		}
+
+		if (ContrailOffset > 0)
+		{
+			static std::vector<UObject*> Contrails;
+			static bool bScanned = false;
+
+			if (!bScanned)
+			{
+				bScanned = true;
+
+				if (auto ContrailClass = FindObject<UClass>(L"/Script/FortniteGame.AthenaSkyDiveContrailItemDefinition"))
+				{
+					for (auto Contrail : GetAllObjectsOfClass(ContrailClass))
+					{
+						if (Contrail && !Contrail->GetName().starts_with("Default__"))
+							Contrails.push_back(Contrail);
+					}
+				}
+
+				LOG_INFO(LogBots, "Contrails available for bots: {}", Contrails.size());
+			}
+
+			if (!Contrails.empty())
+				*(UObject**)(Loadout + ContrailOffset) = Contrails[std::rand() % Contrails.size()];
+		}
+
+		if (auto OnRepFn = FindObject<UFunction>(L"/Script/FortniteGame.FortPlayerPawn.OnRep_CosmeticLoadout"))
+			Pawn->ProcessEvent(OnRepFn);
+	}
+
+	static void BotStartLanding(PlayerBot& Bot, APawn* Pawn, float Now)
+	{
+		Bot.bInAir = true;
+		Bot.bChuteOpen = false;
+		Bot.AirStartTime = Now;
+		Bot.NextGroundProbeTime = Now + 1.f;
+
+		BotApplyAirCosmetics(Pawn);
+		BotSetAirFlag(Pawn, "bIsSkydiving", L"/Script/FortniteGame.FortPlayerPawn.OnRep_IsSkydiving", true);
+	}
+
+	static void BotTickLanding(PlayerBot& Bot, APawn* Pawn, float Now, float Dt)
+	{
+		const FVector Location = Pawn->GetActorLocation();
+
+		if (!Bot.bChuteOpen && Now >= Bot.NextGroundProbeTime)
+		{
+			Bot.NextGroundProbeTime = Now + 0.25f;
+
+			// Look for ground below: sweep down and go straight back (same tick, so clients never see it).
+			const bool bGroundClose = BotSweepTo(Pawn, FVector(Location.X, Location.Y, Location.Z - ChuteDeployHeight));
+			static auto TeleportFn = FindObject<UFunction>(L"/Script/Engine.Actor.K2_TeleportTo");
+
+			if (TeleportFn)
+			{
+				struct { FVector DestLocation; FRotator DestRotation; bool ReturnValue; } Params{ Location, FRotator(), false };
+				Pawn->ProcessEvent(TeleportFn, &Params);
+			}
+
+			if (bGroundClose)
+			{
+				Bot.bChuteOpen = true;
+				BotSetAirFlag(Pawn, "bIsParachuteOpen", L"/Script/FortniteGame.FortPlayerPawn.OnRep_IsParachuteOpen", true);
+			}
+		}
+
+		const float Fall = (Bot.bChuteOpen ? ChuteFallSpeed : SkydiveFallSpeed) * Dt;
+		const float Distance = std::sqrt(Location.X * Location.X + Location.Y * Location.Y);
+		const float Forward = Distance > 1000.f ? ForwardAirSpeed * Dt : 0.f;
+
+		FVector Next(Location.X, Location.Y, Location.Z - Fall);
+
+		if (Forward > 0.f)
+		{
+			Next.X -= Location.X / Distance * Forward;
+			Next.Y -= Location.Y / Distance * Forward;
+		}
+
+		const bool bHitSomething = BotSweepTo(Pawn, Next);
+
+		if (bHitSomething || Next.Z < MinAltitude || Now - Bot.AirStartTime > MaxAirSeconds)
+		{
+			Bot.bInAir = false;
+			Bot.bMoving = false;
+			Bot.bHasBaseline = false;
+			Bot.NextDecisionTime = Now + 2.f + (std::rand() % 30) / 10.f;
+
+			BotSetAirFlag(Pawn, "bIsSkydiving", L"/Script/FortniteGame.FortPlayerPawn.OnRep_IsSkydiving", false);
+			BotSetAirFlag(Pawn, "bIsParachuteOpen", L"/Script/FortniteGame.FortPlayerPawn.OnRep_IsParachuteOpen", false);
+			BotWakeMovement(Pawn);
+		}
+	}
+
+	// Server time at which the bus stops letting players stay on board (where AFK players get dropped).
+	static float GetBusDropEndTime(AActor* Aircraft)
+	{
+		static int DropEndTimeOffset = Aircraft->GetOffset("DropEndTime", false);
+		return DropEndTimeOffset == -1 ? -1.f : Aircraft->Get<float>(DropEndTimeOffset);
+	}
+
 	static void Tick()
 	{
 		const bool bBotsModeEnabled = IsBotsMode();
@@ -778,10 +950,10 @@ namespace Bots
 
 			if (Phase >= EAthenaGamePhase::Aircraft && !PlayerBot.bJumped)
 			{
-				if (PlayerBot.JumpAtTime < 0.f)
+				if (PlayerBot.ThankAtTime < 0.f)
 				{
-					PlayerBot.ThankAtTime = AircraftStartTime + 1.f + (std::rand() % 50) / 10.f;      // 1 - 6s after the bus started
-					PlayerBot.JumpAtTime = AircraftStartTime + 4.f + (std::rand() % 400) / 10.f;      // 4 - 44s after the bus started
+					PlayerBot.ThankAtTime = AircraftStartTime + 1.f + (std::rand() % 50) / 10.f; // 1 - 6s after the bus started
+					PlayerBot.JumpAtTime = (std::rand() % 15) / 10.f; // how many seconds BEFORE the end of the route (0 - 1.4)
 				}
 
 				bool bInAircraft = CurrentPlayerState->IsInAircraft();
@@ -806,21 +978,21 @@ namespace Bots
 						CurrentPlayer->ProcessEvent(ServerThankBusDriverFn);
 				}
 
-				if (Now >= PlayerBot.JumpAtTime)
+				// Stay in the bus until the end of the route, like an AFK player.
+				const float DropEndTime = Aircraft ? GetBusDropEndTime(Aircraft) : -1.f;
+				const bool bEndOfRoute = DropEndTime > 0.f
+					? GameState->GetServerWorldTimeSeconds() >= DropEndTime - PlayerBot.JumpAtTime - 0.5f
+					: (Phase > EAthenaGamePhase::Aircraft || Now >= AircraftStartTime + 45.f);
+
+				if (bEndOfRoute && ServerAttemptAircraftJumpFn)
 				{
 					PlayerBot.bJumped = true;
-					PlayerBot.NextDecisionTime = Now + 6.f; // let them fall / glide for a bit first
 
-					if (ServerAttemptAircraftJumpFn)
-					{
-						FRotator JumpRotation{};
-						JumpRotation.Yaw = (float)(std::rand() % 360);
-						CurrentPlayer->ProcessEvent(ServerAttemptAircraftJumpFn, &JumpRotation);
-					}
-					else
-					{
-						LOG_ERROR(LogBots, "Could not find ServerAttemptAircraftJump!");
-					}
+					FRotator JumpRotation{};
+					CurrentPlayer->ProcessEvent(ServerAttemptAircraftJumpFn, &JumpRotation);
+
+					if (auto NewPawn = CurrentPlayer->GetPawn())
+						BotStartLanding(PlayerBot, NewPawn, Now);
 				}
 
 				continue;
@@ -828,6 +1000,12 @@ namespace Bots
 
 			if (!CurrentPawn || CurrentPawn->IsActorBeingDestroyed())
 				continue;
+
+			if (PlayerBot.bInAir)
+			{
+				BotTickLanding(PlayerBot, CurrentPawn, Now, Dt);
+				continue;
+			}
 
 			// 3. Very simple "casual player" movement: wander around in random directions, sometimes stand still, sometimes jump.
 
