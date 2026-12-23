@@ -30,13 +30,15 @@ namespace OneStarEvents
         return Output;
     }
 
-    inline void Post(const std::string& Body)
+    inline std::string Post(const std::string& Body)
     {
         HINTERNET Session = WinHttpOpen(L"OneStar", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!Session)
-            return;
+        std::string Response;
 
-        WinHttpSetTimeouts(Session, 2000, 2000, 2000, 2000);
+        if (!Session)
+            return Response;
+
+        WinHttpSetTimeouts(Session, 500, 500, 500, 500); // runs on the game thread, the backend is local
 
         HINTERNET Connection = WinHttpConnect(Session, L"127.0.0.1", 3552, 0);
         if (Connection)
@@ -46,21 +48,32 @@ namespace OneStarEvents
             {
                 const wchar_t* Headers = L"Content-Type: application/json";
                 if (WinHttpSendRequest(Request, Headers, static_cast<DWORD>(-1), (LPVOID)Body.data(), static_cast<DWORD>(Body.size()), static_cast<DWORD>(Body.size()), 0))
-                    WinHttpReceiveResponse(Request, nullptr);
+                {
+                    if (WinHttpReceiveResponse(Request, nullptr))
+                    {
+                        char Buffer[1024];
+                        DWORD Read = 0;
+
+                        while (WinHttpReadData(Request, Buffer, sizeof(Buffer), &Read) && Read > 0)
+                            Response.append(Buffer, Read);
+                    }
+                }
                 WinHttpCloseHandle(Request);
             }
             WinHttpCloseHandle(Connection);
         }
 
         WinHttpCloseHandle(Session);
+        return Response;
     }
 
-    inline void Send(const std::string& Type, const std::string& Player)
+    // Returns the backend's answer (empty if it could not be reached).
+    inline std::string Send(const std::string& Type, const std::string& Player)
     {
         if (Player.empty())
-            return;
+            return "";
 
         const std::string Body = "{\"type\":\"" + Type + "\",\"player\":\"" + Escape(Player) + "\",\"matchId\":\"" + MatchId() + "\"}";
-        std::thread([Body]() { Post(Body); }).detach();
+        return Post(Body);
     }
 }

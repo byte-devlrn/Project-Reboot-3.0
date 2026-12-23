@@ -45,6 +45,7 @@ public:
 
 	// Landing after the bus (the server drives the fall, bots have no client to do it)
 	bool bInAir = false;
+	bool bWasInAircraft = false;
 	bool bChuteOpen = false;
 	float AirStartTime = 0.f;
 	float NextGroundProbeTime = 0.f;
@@ -978,7 +979,19 @@ namespace Bots
 				}
 
 				if (!bInAircraft)
+				{
+					// The game itself can drop the bot from the bus: we still have to drive its fall.
+					if (PlayerBot.bWasInAircraft && CurrentPawn)
+					{
+						PlayerBot.bJumped = true;
+						LOG_INFO(LogBots, "[Landing] the game dropped a bot from the bus");
+						BotStartLanding(PlayerBot, CurrentPawn, Now);
+					}
+
 					continue;
+				}
+
+				PlayerBot.bWasInAircraft = true;
 
 				if (!PlayerBot.bThanked && Now >= PlayerBot.ThankAtTime)
 				{
@@ -997,6 +1010,7 @@ namespace Bots
 				if (bEndOfRoute && ServerAttemptAircraftJumpFn)
 				{
 					PlayerBot.bJumped = true;
+					LOG_INFO(LogBots, "[Landing] jump: DropEndTime={} ServerTime={}", DropEndTime, GameState->GetServerWorldTimeSeconds());
 
 					FRotator JumpRotation{};
 					CurrentPlayer->ProcessEvent(ServerAttemptAircraftJumpFn, &JumpRotation);

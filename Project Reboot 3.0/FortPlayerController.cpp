@@ -1,5 +1,99 @@
 #include "FortPlayerController.h"
 #include "OneStarEvents.h"
+#include "KismetStringLibrary.h"
+
+// Writes the new quest counters into the player's replicated UpdatedObjectiveStats, so the client shows them mid match.
+static void OneStarShowProgress(UObject* PlayerController, const std::string& Response)
+{
+	LOG_INFO(LogDev, "[Quest] backend answered: {}", Response.empty() ? std::string("(nothing)") : Response);
+
+	const std::string Marker = "\"hud\":\"";
+	auto Start = Response.find(Marker);
+
+	if (!PlayerController || Start == std::string::npos)
+		return;
+
+	Start += Marker.size();
+	const std::string Hud = Response.substr(Start, Response.find('"', Start) - Start);
+
+	const int ArrayOffset = PlayerController->GetOffset("UpdatedObjectiveStats", false);
+	static const int QuestOffset = FindOffsetStruct("/Script/FortniteGame.FortUpdatedObjectiveStat", "Quest", false);
+	static const int NameOffset = FindOffsetStruct("/Script/FortniteGame.FortUpdatedObjectiveStat", "BackendName", false);
+	static const int ValueOffset = FindOffsetStruct("/Script/FortniteGame.FortUpdatedObjectiveStat", "StatValue", false);
+
+	if (ArrayOffset == -1 || QuestOffset < 0 || NameOffset <= 0 || ValueOffset <= 0 || QuestOffset > 64 || NameOffset > 64 || ValueOffset > 64)
+	{
+		LOG_WARN(LogDev, "[Quest] unexpected layout: {} {} {} {}", ArrayOffset, QuestOffset, NameOffset, ValueOffset);
+		return;
+	}
+
+	const int End = (std::max)((std::max)(QuestOffset + 8, NameOffset + 8), ValueOffset + 4);
+	const int Stride = (End + 7) & ~7;
+	auto Stats = PlayerController->GetPtr<TArray<uint8_t>>(ArrayOffset);
+
+	static auto QuestClass = FindObject<UClass>(L"/Script/FortniteGame.FortQuestItemDefinition");
+
+	size_t Position = 0;
+
+	for (size_t Next; (Next = Hud.find(';', Position)) != std::string::npos; Position = Next + 1)
+	{
+		const std::string Entry = Hud.substr(Position, Next - Position);
+		const auto First = Entry.find('|');
+		const auto Second = Entry.find('|', First + 1);
+
+		if (First == std::string::npos || Second == std::string::npos)
+			continue;
+
+		const std::string QuestName = Entry.substr(0, First);
+		const std::string Objective = Entry.substr(First + 1, Second - First - 1);
+		const int Value = atoi(Entry.c_str() + Second + 1);
+
+		UObject* Quest = nullptr;
+
+		for (auto Object : GetAllObjectsOfClass(QuestClass))
+		{
+			if (Object && _stricmp(Object->GetName().c_str(), QuestName.c_str()) == 0)
+			{
+				Quest = Object;
+				break;
+			}
+		}
+
+		if (!Quest)
+		{
+			LOG_WARN(LogDev, "[Quest] definition not loaded: {}", QuestName);
+			continue;
+		}
+
+		const std::wstring WideObjective(Objective.begin(), Objective.end());
+		const FName BackendName = UKismetStringLibrary::Conv_StringToName(WideObjective.c_str());
+
+		uint8_t* Element = nullptr;
+
+		for (int i = 0; i < Stats->ArrayNum; ++i)
+		{
+			auto Current = Stats->AtPtr(i, Stride);
+
+			if (*(UObject**)(Current + QuestOffset) == Quest)
+				Element = Current;
+		}
+
+		if (Element)
+		{
+			*(int*)(Element + ValueOffset) = Value;
+		}
+		else
+		{
+			uint8_t NewStat[96]{};
+			*(UObject**)(NewStat + QuestOffset) = Quest;
+			*(FName*)(NewStat + NameOffset) = BackendName;
+			*(int*)(NewStat + ValueOffset) = Value;
+			Stats->Add(NewStat[0], Stride);
+		}
+
+		LOG_INFO(LogDev, "[Quest] sent to player: {} = {}", QuestName, Value);
+	}
+}
 
 #include "Rotator.h"
 #include "BuildingSMActor.h"
@@ -475,7 +569,7 @@ void AFortPlayerController::ServerAttemptInteractHook(UObject* Context, FFrame* 
 		BuildingContainer->BounceContainer();
 
 		if (auto ChestPlayerState = PlayerController->GetPlayerState())
-			OneStarEvents::Send("chest", ChestPlayerState->GetPlayerName().ToString());
+			OneStarShowProgress(PlayerController, OneStarEvents::Send("chest", ChestPlayerState->GetPlayerName().ToString()));
 
 		BuildingContainer->ForceNetUpdate(); // ?
 
@@ -1393,7 +1487,7 @@ void AFortPlayerController::ClientOnPawnDiedHook(AFortPlayerController* PlayerCo
 
 			KillerPlayerState->ClientReportKill(DeadPlayerState);
 
-			OneStarEvents::Send("kill", KillerPlayerState->GetPlayerName().ToString());
+			OneStarShowProgress(KillerPlayerState->GetOwner(), OneStarEvents::Send("kill", KillerPlayerState->GetPlayerName().ToString()));
 
 			// KillerPlayerState->OnRep_Kills();
 
