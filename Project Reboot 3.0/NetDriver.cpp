@@ -40,6 +40,8 @@ void UNetDriver::RemoveNetworkActor(AActor* Actor)
 	// RenamedStartupActors.Remove(Actor->GetFName());
 }
 
+void OneStarTickLanding(UNetDriver* NetDriver); // FortPlayerController.cpp
+
 void UNetDriver::TickFlushHook(UNetDriver* NetDriver)
 {
 	if (bShouldDestroyAllPlayerBuilds) // i hate this
@@ -67,6 +69,8 @@ void UNetDriver::TickFlushHook(UNetDriver* NetDriver)
 
 	if (Globals::bStartedListening)
 	{
+		OneStarTickLanding(NetDriver);
+
 		if (!Globals::bShouldUseReplicationGraph)
 		{
 			NetDriver->ServerReplicateActors();

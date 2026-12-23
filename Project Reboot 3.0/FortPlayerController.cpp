@@ -119,6 +119,89 @@ static void OneStarShowProgress(UObject* PlayerController, const std::string& Re
 #include "gui.h"
 #include "FortAthenaMutator_InventoryOverride.h"
 #include "FortAthenaMutator_TDM.h"
+#include "NetDriver.h"
+#include "NetConnection.h"
+#include <map>
+
+// Sends one quest event with the position of the player's pawn.
+static void OneStarSendEvent(AFortPlayerController* PlayerController, const std::string& Type)
+{
+	if (!PlayerController)
+		return;
+
+	auto PlayerState = PlayerController->GetPlayerState();
+	auto Pawn = PlayerController->GetMyFortPawn();
+
+	if (!PlayerState || !Pawn)
+		return;
+
+	const FVector Location = Pawn->GetActorLocation();
+	OneStarShowProgress(PlayerController, OneStarEvents::Send(Type, PlayerState->GetPlayerName().ToString(), Location.X, Location.Y));
+}
+
+static bool OneStarReadFlag(UObject* Pawn, const char* PropertyName)
+{
+	const int Offset = Pawn->GetOffset(PropertyName, false);
+	return Offset != -1 && Pawn->ReadBitfieldValue(Offset, GetFieldMask(Pawn->GetProperty(PropertyName)));
+}
+
+// Called every server tick: reports the first landing of every real player after the bus.
+void OneStarTickLanding(UNetDriver* NetDriver)
+{
+	struct LandingState { bool bWasInAir = false; bool bReported = false; int GroundSamples = 0; };
+	static std::map<std::string, LandingState> States;
+	static ULONGLONG NextCheck = 0;
+
+	const ULONGLONG Now = GetTickCount64();
+
+	if (Now < NextCheck)
+		return;
+
+	NextCheck = Now + 250;
+
+	auto World = GetWorld();
+	auto GameState = World ? Cast<AFortGameStateAthena>(World->GetGameState()) : nullptr;
+
+	if (!GameState || GameState->GetGamePhase() < EAthenaGamePhase::Aircraft)
+	{
+		States.clear();
+		return;
+	}
+
+	auto& Connections = NetDriver->GetClientConnections();
+
+	for (int i = 0; i < Connections.Num(); ++i)
+	{
+		static auto PlayerControllerOffset = Connections.at(i)->GetOffset("PlayerController");
+		auto PlayerController = Cast<AFortPlayerController>(Connections.at(i)->Get(PlayerControllerOffset));
+
+		if (!PlayerController)
+			continue;
+
+		auto PlayerState = PlayerController->GetPlayerState();
+		auto Pawn = PlayerController->GetMyFortPawn();
+
+		if (!PlayerState || !Pawn)
+			continue;
+
+		auto& State = States[PlayerState->GetPlayerName().ToString()];
+
+		if (State.bReported)
+			continue;
+
+		if (OneStarReadFlag(Pawn, "bIsSkydiving") || OneStarReadFlag(Pawn, "bIsParachuteOpen"))
+		{
+			State.bWasInAir = true;
+			State.GroundSamples = 0;
+		}
+		else if (State.bWasInAir && ++State.GroundSamples >= 3)
+		{
+			State.bReported = true;
+			OneStarSendEvent(PlayerController, "land");
+		}
+	}
+}
+
 
 void AFortPlayerController::ClientReportDamagedResourceBuilding(ABuildingSMActor* BuildingSMActor, EFortResourceType PotentialResourceType, int PotentialResourceCount, bool bDestroyed, bool bJustHitWeakspot)
 {
@@ -568,8 +651,13 @@ void AFortPlayerController::ServerAttemptInteractHook(UObject* Context, FFrame* 
 		(*(int*)(__int64(SearchBounceData) + SearchAnimationCountOffset))++;
 		BuildingContainer->BounceContainer();
 
-		if (auto ChestPlayerState = PlayerController->GetPlayerState())
-			OneStarShowProgress(PlayerController, OneStarEvents::Send("chest", ChestPlayerState->GetPlayerName().ToString()));
+		// every container comes through here, only chests and ammo boxes count
+		const std::string ContainerClass = BuildingContainer->ClassPrivate->GetName();
+
+		if (ContainerClass.find("Tiered_Chest") != std::string::npos)
+			OneStarSendEvent(PlayerController, "chest");
+		else if (ContainerClass.find("Tiered_Ammo") != std::string::npos)
+			OneStarSendEvent(PlayerController, "ammobox");
 
 		BuildingContainer->ForceNetUpdate(); // ?
 
@@ -1487,7 +1575,7 @@ void AFortPlayerController::ClientOnPawnDiedHook(AFortPlayerController* PlayerCo
 
 			KillerPlayerState->ClientReportKill(DeadPlayerState);
 
-			OneStarShowProgress(KillerPlayerState->GetOwner(), OneStarEvents::Send("kill", KillerPlayerState->GetPlayerName().ToString()));
+			OneStarSendEvent((AFortPlayerController*)KillerPlayerState->GetOwner(), "kill");
 
 			// KillerPlayerState->OnRep_Kills();
 

@@ -1,6 +1,7 @@
 #include "commands.h"
 
 #include "FortAthenaAIBotSpawnerData.h"
+#include "OneStarEvents.h"
 
 #include <map>
 #include <string>
@@ -137,7 +138,22 @@ void ServerCheatHook(AFortPlayerControllerAthena* PlayerController, FString Msg)
 		auto& Command = Arguments[0];
 		std::transform(Command.begin(), Command.end(), Command.begin(), ::tolower);
 
-		if (Command == "giveitem")
+		if (Command == "poi")
+		{
+			auto PoiPawn = PlayerController->GetMyFortPawn();
+
+			if (NumArgs < 1 || !PoiPawn)
+			{
+				SendMessageToConsole(PlayerController, L"Usage: cheat poi <name> (e.g. cheat poi lazylinks), standing in the middle of the location.");
+				return;
+			}
+
+			const FVector PoiLocation = PoiPawn->GetActorLocation();
+			const std::string Answer = OneStarEvents::Send("poi", PlayerState->GetPlayerName().ToString(), PoiLocation.X, PoiLocation.Y, Arguments[1]);
+			const std::wstring Shown(Answer.begin(), Answer.end());
+			SendMessageToConsole(PlayerController, Answer.empty() ? L"Backend did not answer." : Shown.c_str());
+		}
+		else if (Command == "giveitem")
 		{
 			if (NumArgs < 1)
 			{

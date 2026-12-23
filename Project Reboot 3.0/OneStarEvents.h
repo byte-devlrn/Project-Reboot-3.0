@@ -68,12 +68,15 @@ namespace OneStarEvents
     }
 
     // Returns the backend's answer (empty if it could not be reached).
-    inline std::string Send(const std::string& Type, const std::string& Player)
+    // X/Y are world coordinates, the backend turns them into a named location (responses/poi.json).
+    inline std::string Send(const std::string& Type, const std::string& Player, float X, float Y, const std::string& Name = "")
     {
         if (Player.empty())
             return "";
 
-        const std::string Body = "{\"type\":\"" + Type + "\",\"player\":\"" + Escape(Player) + "\",\"matchId\":\"" + MatchId() + "\"}";
+        const std::string Body = "{\"type\":\"" + Type + "\",\"player\":\"" + Escape(Player) + "\",\"matchId\":\"" + MatchId()
+            + "\",\"x\":" + std::to_string(static_cast<int>(X)) + ",\"y\":" + std::to_string(static_cast<int>(Y))
+            + ",\"name\":\"" + Escape(Name) + "\"}";
         return Post(Body);
     }
 }
